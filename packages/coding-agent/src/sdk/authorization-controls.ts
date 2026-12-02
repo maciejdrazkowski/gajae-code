@@ -11,6 +11,8 @@ import {
 	validateProviderApiKey,
 } from "@gajae-code/ai/core";
 import type { OAuthPrompt, OAuthPromptKind } from "@gajae-code/ai/utils/oauth/types";
+import { logger } from "@gajae-code/utils";
+import { FileLockAcquireError, withFileLock } from "../config/file-lock";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 import {
@@ -240,6 +242,28 @@ class AuthorizationBusyError extends Error {
 
 	constructor() {
 		super("Authorization is busy");
+	}
+}
+
+/**
+ * Run `write` under the models.yml lock provider setup commits with. A lock held past the
+ * acquisition budget is `busy`. Where the lock cannot be created (read-only or missing config
+ * directory) no provider-setup commit can happen either, so the write goes ahead without it.
+ */
+async function underModelsLock(modelsPath: string, write: () => Promise<void>): Promise<void> {
+	let entered = false;
+	try {
+		await withFileLock(modelsPath, async () => {
+			entered = true;
+			await write();
+		});
+	} catch (error) {
+		if (entered) throw error;
+		if (error instanceof FileLockAcquireError) throw new AuthorizationBusyError();
+		const code = (error as { code?: unknown }).code;
+		if (code !== "EACCES" && code !== "EROFS" && code !== "ENOENT" && code !== "EPERM") throw error;
+		logger.debug("models.yml lock unavailable; storing the API key without it", { code });
+		await write();
 	}
 }
 
@@ -840,7 +864,11 @@ export class AuthorizationControls {
 			}
 			// Replace, not add: stored keys resolve before sign-ins, so a key beside OAuth rows
 			// would silently move the provider to key billing (`methods.apiKey.replacesSignIn`).
-			await this.#session.modelRegistry.authStorage.set(provider, { type: "api_key", key });
+			// Under the models.yml lock provider setup commits with, so a key write never lands between
+			// its stored-key/origin check and its endpoint commit.
+			const modelsPath = this.#session.modelRegistry.getModelsConfigPath();
+			const store = () => this.#session.modelRegistry.authStorage.set(provider, { type: "api_key", key });
+			await (modelsPath ? underModelsLock(modelsPath, store) : store());
 			this.#assertCurrent();
 			const stored = this.#session.modelRegistry.authStorage.get(resolveOAuthStorageProvider(provider));
 			if (stored?.type !== "api_key" || stored.key !== key) throw new Error("API key was not stored");
