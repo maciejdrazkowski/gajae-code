@@ -5,6 +5,7 @@ import {
 	type CompactionEntry,
 	type ModelChangeEntry,
 	type SessionEntry,
+	SessionManager,
 	type SessionMessageEntry,
 	type ThinkingLevelChangeEntry,
 } from "@gajae-code/coding-agent/session/session-manager";
@@ -292,6 +293,22 @@ describe("buildSessionContext", () => {
 				expect(first.providerPayload).toBeUndefined();
 				// No block: the kept messages from firstKeptEntryId stay.
 				expect(ctx.messages).toHaveLength(4);
+			});
+
+			it("replays a long block whole from a live session manager, where long strings are held externally", () => {
+				const text = `Long summary. ${"s".repeat(4000)}`;
+				const sm = SessionManager.inMemory();
+				sm.appendMessage({ role: "user", content: "first", timestamp: 1 });
+				const firstId = sm.getEntries()[0]!.id;
+				sm.appendCompaction(text, undefined, firstId, 10, undefined, false, {
+					anthropicCompactionBlock: { ...block, content: text, summary: text },
+				});
+				sm.appendMessage({ role: "user", content: "after compact", timestamp: 2 });
+				const ctx = sm.buildSessionContext();
+				expect(ctx.messages).toHaveLength(2);
+				const first = ctx.messages[0];
+				if (first?.role !== "compactionSummary") throw new Error("Expected compaction summary message");
+				expect(first.providerPayload).toEqual({ ...block, content: text });
 			});
 
 			it("uses only the newest compaction block after a second compaction", () => {

@@ -7,9 +7,11 @@ import * as path from "node:path";
 import * as util from "node:util";
 import { type AgentMessage, canContinuePersistedHistory } from "@gajae-code/agent-core";
 import {
+	ANTHROPIC_COMPACTION_BLOCK_PRESERVE_KEY,
 	anthropicCompactionBlockCoversKeptMessages,
 	getPreservedAnthropicCompactionBlock,
 	type ConfiguredModelChainEntry as SharedConfiguredModelChainEntry,
+	withAnthropicCompactionBlockPreserveData,
 } from "@gajae-code/agent-core/compaction";
 import type {
 	ImageContent,
@@ -6078,7 +6080,7 @@ function materializeProviderVisibleEntrySync(entry: SessionEntry, stores: Reside
 					"placeholder",
 				)
 			: undefined;
-		const preserveData =
+		let preserveData =
 			remoteRecord && replacementHistory !== undefined && replacementHistory !== remoteRecord.replacementHistory
 				? {
 						...entry.preserveData,
@@ -6088,6 +6090,21 @@ function materializeProviderVisibleEntrySync(entry: SessionEntry, stores: Reside
 						},
 					}
 				: entry.preserveData;
+		// The stored block's text and summary are long strings, externalized like the entry summary.
+		// The provider must see them whole: a placeholder in their place would fail the signature check on
+		// replay, so a block whose bytes are gone is dropped and the summary text is sent instead.
+		const storedBlock = preserveData?.[ANTHROPIC_COMPACTION_BLOCK_PRESERVE_KEY];
+		if (isRecord(storedBlock)) {
+			try {
+				const block = materializeResidentValueSync(storedBlock, stores, "block", new Map(), "throw");
+				if (block !== storedBlock) {
+					preserveData = { ...preserveData, [ANTHROPIC_COMPACTION_BLOCK_PRESERVE_KEY]: block };
+				}
+			} catch (error) {
+				if (!(error instanceof ResidentBlobMissingError)) throw error;
+				preserveData = withAnthropicCompactionBlockPreserveData(preserveData, undefined);
+			}
+		}
 		return {
 			...entry,
 			summary: typeof summary === "string" ? summary : entry.summary,
