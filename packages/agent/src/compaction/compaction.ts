@@ -21,7 +21,14 @@ import { normalizeMessagesForProvider, normalizeTools } from "../agent-loop";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage, AgentTool } from "../types";
 import type { AdaptiveCompactionDecisionState, AdaptiveCompactionOptions } from "./adaptive";
-import { requestAnthropicNativeCompaction, shouldUseAnthropicNativeCompaction } from "./anthropic";
+import {
+	type AnthropicNativeCompactionResult,
+	anthropicCompactionBlockCoversKeptMessages,
+	getPreservedAnthropicCompactionBlock,
+	requestAnthropicNativeCompaction,
+	shouldUseAnthropicNativeCompaction,
+	withAnthropicCompactionBlockPreserveData,
+} from "./anthropic";
 import type { CompactionEntry, SessionEntry } from "./entries";
 import {
 	type CompactionSummaryMessage,
@@ -1531,8 +1538,12 @@ export function prepareCompaction(
 			prevCompaction.tokensBefore,
 			prevCompaction.timestamp,
 			prevCompaction.shortSummary,
+			getPreservedAnthropicCompactionBlock(prevCompaction.preserveData, prevCompaction.summary),
 		);
-		const keptFrom = pathEntries.findIndex(entry => entry.id === prevCompaction.firstKeptEntryId);
+		// A block compaction summarized the whole conversation: the session context holds no kept messages after it.
+		const keptFrom = anthropicCompactionBlockCoversKeptMessages(prevCompaction.preserveData)
+			? -1
+			: pathEntries.findIndex(entry => entry.id === prevCompaction.firstKeptEntryId);
 		for (let i = keptFrom; i >= 0 && i < prevCompactionIndex; i++) {
 			const kept = getMessageFromEntry(pathEntries[i]);
 			if (kept) previousKeptMessages.push(kept);
@@ -1641,7 +1652,11 @@ export async function compact(
 		turnReasoning: options?.turnReasoning,
 	};
 
-	let preserveData = withOpenAiRemoteCompactionPreserveData(previousPreserveData, undefined);
+	// The previous compaction's block belongs to its own summary text, never to this one.
+	let preserveData = withAnthropicCompactionBlockPreserveData(
+		withOpenAiRemoteCompactionPreserveData(previousPreserveData, undefined),
+		undefined,
+	);
 	if (settings.remoteEnabled !== false && shouldUseOpenAiRemoteCompaction(model)) {
 		const previousRemoteCompaction = getPreservedOpenAiRemoteCompactionData(previousPreserveData);
 		const remoteMessages = [...messagesToSummarize, ...turnPrefixMessages, ...recentMessages];
@@ -1694,10 +1709,11 @@ export async function compact(
 		}
 	}
 
-	const nativeSummary =
+	const native =
 		settings.remoteEnabled !== false && !summaryOptions.remoteEndpoint
 			? await tryAnthropicNativeSummary(preparation, model, apiKey, customInstructions, signal, summaryOptions)
 			: undefined;
+	const nativeSummary = native?.summary;
 
 	// Generate summaries (can be parallel if both needed) and merge into one
 	let summary: string;
@@ -1770,6 +1786,9 @@ export async function compact(
 	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
 	summary = upsertFileOperations(summary, readFiles, modifiedFiles);
 	const shortSummary = deriveShortSummary(summary);
+	if (native?.block) {
+		preserveData = withAnthropicCompactionBlockPreserveData(preserveData, { ...native.block, summary });
+	}
 
 	if (!firstKeptEntryId) {
 		throw new Error("First kept entry has no ID - session may need migration");
@@ -1798,11 +1817,11 @@ async function tryAnthropicNativeSummary(
 	customInstructions: string | undefined,
 	signal: AbortSignal | undefined,
 	options: SummaryOptions,
-): Promise<string | undefined> {
+): Promise<AnthropicNativeCompactionResult | undefined> {
 	const {
 		messagesToSummarize,
 		turnPrefixMessages,
-		isSplitTurn,
+		recentMessages,
 		previousSummary,
 		previousSummaryMessage,
 		previousKeptMessages = [],
@@ -1812,15 +1831,17 @@ async function tryAnthropicNativeSummary(
 	if (messagesToSummarize.length === 0 && turnPrefixMessages.length === 0) return undefined;
 
 	// The conversation as the model saw it: the previous summary message exactly as the
-	// session context holds it, then the summarized turns, converted like a normal request.
+	// session context holds it, then the whole conversation after it, converted like a normal
+	// request. No recent messages stay out of the summary: the signed block that comes back
+	// replaces everything before the next message, so a kept tail could not follow it.
 	const nativeMessages: AgentMessage[] = [];
 	if (previousSummaryMessage) nativeMessages.push(previousSummaryMessage, ...previousKeptMessages);
-	nativeMessages.push(...messagesToSummarize, ...turnPrefixMessages);
+	nativeMessages.push(...messagesToSummarize, ...turnPrefixMessages, ...recentMessages);
 
 	const basePrompt = baseSummaryPrompt(previousSummary, options.promptOverride, customInstructions);
 	const instructions = prompt.render(compactionNativeInstructionsPrompt, {
 		system: SUMMARIZATION_SYSTEM_PROMPT,
-		splitTurn: isSplitTurn && turnPrefixMessages.length > 0,
+		splitTurn: false,
 		previousSummary: Boolean(previousSummary),
 		additionalContext: formatAdditionalContext(options.extraContext),
 		instructions: basePrompt,
@@ -1831,7 +1852,7 @@ async function tryAnthropicNativeSummary(
 		if (previousSummary && !previousSummaryMessage) {
 			throw new Error("Native compaction needs the previous summary message and the preparation has none");
 		}
-		const summary = await requestAnthropicNativeCompaction(
+		const result = await requestAnthropicNativeCompaction(
 			model,
 			{
 				systemPrompt: options.systemPrompt,
@@ -1864,7 +1885,7 @@ async function tryAnthropicNativeSummary(
 			model: model.id,
 			provider: model.provider,
 		});
-		return summary;
+		return result;
 	} catch (err) {
 		if (signal?.aborted || isAbortError(err)) throw err;
 		const error = err instanceof Error ? err.message : String(err);

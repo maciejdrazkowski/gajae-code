@@ -230,6 +230,100 @@ describe("buildSessionContext", () => {
 			expect((ctx.messages[1] as { content: string }).content).toBe("after compact");
 		});
 
+		describe("Anthropic compaction block", () => {
+			const block = {
+				type: "anthropicCompactionBlock" as const,
+				provider: "anthropic",
+				model: "claude-opus-5-5",
+				content: "Block text",
+				signature: "sig-block",
+			};
+			const withBlock = (summary: string, stored: string = summary): CompactionEntry => ({
+				...compaction("3", "2", summary, "1"),
+				preserveData: { anthropicCompactionBlock: { ...block, summary: stored } },
+			});
+			// The session file is JSON lines: the record must survive a serialize/parse round trip.
+			const fromFile = (entries: SessionEntry[]): SessionEntry[] => JSON.parse(JSON.stringify(entries));
+
+			it("replays the stored block as the summary payload and keeps no recent messages", () => {
+				const ctx = buildSessionContext(
+					fromFile([
+						msg("1", null, "user", "first"),
+						msg("2", "1", "assistant", "response"),
+						withBlock("Block text"),
+						msg("4", "3", "user", "after compact"),
+					]),
+				);
+				expect(ctx.messages).toHaveLength(2);
+				const first = ctx.messages[0];
+				if (first?.role !== "compactionSummary") throw new Error("Expected compaction summary message");
+				expect(first.providerPayload).toEqual(block);
+				expect((ctx.messages[1] as { content: string }).content).toBe("after compact");
+			});
+
+			it("falls back to the text, without the block, when the summary text was edited", () => {
+				const ctx = buildSessionContext(
+					fromFile([
+						msg("1", null, "user", "first"),
+						msg("2", "1", "assistant", "response"),
+						withBlock("Edited by the user", "Block text"),
+						msg("4", "3", "user", "after compact"),
+					]),
+				);
+				const first = ctx.messages[0];
+				if (first?.role !== "compactionSummary") throw new Error("Expected compaction summary message");
+				expect(first.providerPayload).toBeUndefined();
+				expect(first.summary).toContain("Edited by the user");
+			});
+
+			it("ignores a malformed stored block", () => {
+				const entry: CompactionEntry = {
+					...compaction("3", "2", "Text summary", "1"),
+					preserveData: { anthropicCompactionBlock: { ...block, signature: "", summary: "Text summary" } },
+				};
+				const ctx = buildSessionContext([
+					msg("1", null, "user", "first"),
+					msg("2", "1", "assistant", "response"),
+					entry,
+					msg("4", "3", "user", "after compact"),
+				]);
+				const first = ctx.messages[0];
+				if (first?.role !== "compactionSummary") throw new Error("Expected compaction summary message");
+				expect(first.providerPayload).toBeUndefined();
+				// No block: the kept messages from firstKeptEntryId stay.
+				expect(ctx.messages).toHaveLength(4);
+			});
+
+			it("uses only the newest compaction block after a second compaction", () => {
+				const second: CompactionEntry = {
+					...compaction("6", "5", "Second block text", "4"),
+					preserveData: {
+						anthropicCompactionBlock: {
+							...block,
+							content: "Second block text",
+							signature: "sig-2",
+							summary: "Second block text",
+						},
+					},
+				};
+				const ctx = buildSessionContext(
+					fromFile([
+						msg("1", null, "user", "a"),
+						msg("2", "1", "assistant", "b"),
+						withBlock("Block text"),
+						msg("4", "3", "user", "c"),
+						msg("5", "4", "assistant", "d"),
+						second,
+						msg("7", "6", "user", "e"),
+					]),
+				);
+				expect(ctx.messages).toHaveLength(2);
+				const first = ctx.messages[0];
+				if (first?.role !== "compactionSummary") throw new Error("Expected compaction summary message");
+				expect(first.providerPayload).toEqual({ ...block, content: "Second block text", signature: "sig-2" });
+			});
+		});
+
 		it("multiple compactions uses latest", () => {
 			const entries: SessionEntry[] = [
 				msg("1", null, "user", "a"),

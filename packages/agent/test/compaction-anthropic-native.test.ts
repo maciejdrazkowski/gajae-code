@@ -443,7 +443,7 @@ describe("Anthropic native compaction request (wire)", () => {
 		expect(health.events[0]?.kind).toBe("fallback");
 	});
 
-	it("puts the previous summary first and flags a split turn in the instructions", async () => {
+	it("puts the previous summary first and sends the turn prefix and the recent messages with it, no split-turn note", async () => {
 		using wire = hookAnthropic(() => compactionResponse("Native summary."));
 		const prefix: AgentMessage[] = [
 			{ role: "user", content: "Now fix the loader.", timestamp: 4 },
@@ -467,8 +467,10 @@ describe("Anthropic native compaction request (wire)", () => {
 		expect(messages[0].role).toBe("user");
 		expect(JSON.stringify(messages[0].content)).toContain("Earlier summary: chose alpha.cfg.");
 		expect(JSON.stringify(messages)).toContain("Editing loader.ts.");
+		// The whole conversation is summarized, so no turn is kept verbatim after the summary.
+		expect(JSON.stringify(messages)).toContain("Next question");
 		const instructions = (wire.calls[0].body.compaction as { instructions: string }).instructions;
-		expect(instructions).toContain("partway through the latest turn");
+		expect(instructions).not.toContain("partway through the latest turn");
 	});
 
 	it("picks the update prompt for iterative native compaction and the plain prompt otherwise", async () => {
@@ -669,7 +671,7 @@ describe("Anthropic native compaction request (wire)", () => {
 		using wire = hookAnthropic(() => compactionResponse("Native summary."));
 		const health = healthSink();
 
-		await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, {
+		await compact(preparation({ recentMessages: [] }), OPUS, "sk-ant-api-test", undefined, undefined, {
 			systemPrompt: SYSTEM_PROMPT,
 			tools: TOOLS,
 			remoteCompactionFallbackHealth: health.hooks,
@@ -914,5 +916,171 @@ describe("Anthropic native compaction routing", () => {
 		expect(calls[0].options.anthropicCompaction?.instructions).toContain("Additional focus: focus on retries");
 		expect(result.summary).toContain("NATIVE SUMMARY");
 		expect(result.summary).not.toContain("LOCAL SUMMARY");
+	});
+});
+
+describe("Anthropic native compaction block (store and replay)", () => {
+	const BLOCK = { content: "Native summary.", signature: "sig-block-1" };
+
+	function blockResponse(content = BLOCK.content, signature: string | null = BLOCK.signature): Response {
+		return sse([
+			MESSAGE_START,
+			{
+				type: "content_block_start",
+				index: 0,
+				content_block: { type: "compaction", content, ...(signature === null ? {} : { signature }) },
+			},
+			{ type: "content_block_stop", index: 0 },
+			{ type: "message_delta", delta: { stop_reason: "compaction" }, usage: { output_tokens: 0 } },
+			{ type: "message_stop" },
+		]);
+	}
+
+	const options = { systemPrompt: SYSTEM_PROMPT, tools: TOOLS };
+
+	it("stores the whole signed block next to the summary text and summarizes the recent messages too", async () => {
+		using wire = hookAnthropic(() => blockResponse());
+		const result = await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, options);
+
+		expect(JSON.stringify(wire.calls[0].body.messages)).toContain("Next question");
+		expect(result.preserveData?.anthropicCompactionBlock).toEqual({
+			type: "anthropicCompactionBlock",
+			provider: "anthropic",
+			model: OPUS.id,
+			content: BLOCK.content,
+			signature: BLOCK.signature,
+			summary: result.summary,
+		});
+	});
+
+	it("stores no block when the API sent none that is signed", async () => {
+		for (const [content, signature] of [
+			[BLOCK.content, null],
+			[BLOCK.content, ""],
+		] as const) {
+			using _wire = hookAnthropic(() => blockResponse(content, signature));
+			const result = await compact(preparation(), OPUS, "sk-ant-api-test", undefined, undefined, options);
+			expect(result.summary).toContain(BLOCK.content);
+			expect(result.preserveData?.anthropicCompactionBlock).toBeUndefined();
+		}
+	});
+
+	it("does not carry the previous compaction's block into a local summary", async () => {
+		using _wire = hookAnthropic(call =>
+			call.body.compaction ? textResponse("plain") : textResponse("Local summary."),
+		);
+		const previousPreserveData = {
+			other: 1,
+			anthropicCompactionBlock: {
+				type: "anthropicCompactionBlock",
+				provider: "anthropic",
+				model: OPUS.id,
+				...BLOCK,
+				summary: "Earlier summary: chose alpha.cfg.",
+			},
+		};
+		const result = await compact(
+			preparationAfterCompaction({ previousPreserveData }),
+			OPUS,
+			"sk-ant-api-test",
+			undefined,
+			undefined,
+			options,
+		);
+		expect(result.summary).toContain("Local summary.");
+		expect(result.preserveData).toEqual({ other: 1 });
+	});
+
+	function entries(preserveData: Record<string, unknown> | undefined, summary = "First summary."): SessionEntry[] {
+		const at = "2026-12-01T10:00:00.000Z";
+		const msg = (id: string, role: "user" | "assistant", text: string, usage?: unknown) =>
+			({
+				type: "message",
+				id,
+				parentId: null,
+				timestamp: at,
+				message: {
+					role,
+					content: role === "assistant" ? [{ type: "text", text }] : text,
+					timestamp: Date.parse(at),
+					...(usage ? { usage, stopReason: "stop" } : {}),
+				},
+			}) as SessionEntry;
+		const usage = { input: 500, output: 10, cacheRead: 0, cacheWrite: 0 };
+		return [
+			msg("u0", "user", "old question"),
+			msg("u1", "user", "kept question"),
+			{
+				type: "compaction",
+				id: "c1",
+				parentId: null,
+				timestamp: "2026-12-01T11:00:00.000Z",
+				summary,
+				shortSummary: "First short.",
+				firstKeptEntryId: "u1",
+				tokensBefore: 12_345,
+				preserveData,
+			} as SessionEntry,
+			msg("u2", "user", "new question"),
+			msg("a2", "assistant", "new answer", usage),
+			msg("u3", "user", "latest question"),
+			msg("a3", "assistant", "latest answer", usage),
+		];
+	}
+
+	const stored = (summary: string) => ({
+		anthropicCompactionBlock: {
+			type: "anthropicCompactionBlock",
+			provider: "anthropic",
+			model: OPUS.id,
+			...BLOCK,
+			summary,
+		},
+	});
+
+	it("prepares the previous summary message with its block, and no kept messages a block compaction covered", () => {
+		const prepared = prepareCompaction(entries(stored("First summary.")), {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: 1,
+		});
+		expect(prepared?.previousSummaryMessage?.providerPayload).toEqual({
+			type: "anthropicCompactionBlock",
+			provider: "anthropic",
+			model: OPUS.id,
+			...BLOCK,
+		});
+		expect(prepared?.previousKeptMessages).toEqual([]);
+	});
+
+	it("prepares the previous summary as text and keeps its kept messages when the summary text differs from the stored one", () => {
+		const prepared = prepareCompaction(entries(stored("First summary."), "First summary, edited."), {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: 1,
+		});
+		expect(prepared?.previousSummaryMessage?.providerPayload).toBeUndefined();
+		// The record still marks the compaction as covering the whole conversation.
+		expect(prepared?.previousKeptMessages).toEqual([]);
+	});
+
+	it("puts the previous block first, unchanged, on the next native request, with the compaction beta", async () => {
+		using wire = hookAnthropic(() => blockResponse("Second native summary.", "sig-block-2"));
+		const previous = prepareCompaction(entries(stored("First summary.")), {
+			...DEFAULT_COMPACTION_SETTINGS,
+			keepRecentTokens: 1,
+		});
+		expect(previous).toBeDefined();
+		const next = {
+			...previous!,
+			settings: { ...previous!.settings, remoteEnabled: true, remoteEndpoint: undefined },
+		};
+		await compact(next, OPUS, "sk-ant-api-test", undefined, undefined, options);
+
+		const messages = wire.calls[0].body.messages as WireMessage[];
+		expect(messages[0]).toEqual({
+			role: "assistant",
+			content: [{ type: "compaction", content: BLOCK.content, signature: BLOCK.signature }],
+		});
+		expect(JSON.stringify(messages.slice(1))).not.toContain("First summary.");
+		expect(wire.calls[0].beta.split(",")).toContain("compact-2026-09-04");
 	});
 });

@@ -156,6 +156,17 @@ function withoutCacheControl<T>(value: T): T {
 	return JSON.parse(JSON.stringify(value, (key, item) => (key === "cache_control" ? undefined : item)));
 }
 
+/**
+ * The native request summarizes the whole conversation: the ordinary turn's messages without its
+ * request-scoped ones, then the reply that turn got, which the turn's own request did not carry yet.
+ */
+function expectWholeConversation(sent: WireMessage[], ordinary: WireBody): void {
+	const turn = withoutCacheControl(withoutRequestScoped(ordinary.messages));
+	expect(sent.slice(0, turn.length)).toEqual(turn);
+	expect(sent).toHaveLength(turn.length + 1);
+	expect(sent[turn.length].role).toBe("assistant");
+}
+
 /** Content-free request shape: field names, tool names, whether a schema has `_i`, block types per message. */
 function requestShape(body: WireBody) {
 	return {
@@ -340,7 +351,7 @@ describe("native compaction request equals the ordinary turn of the same session
 		const sent = withoutCacheControl(compaction.messages);
 		expect(sent.length).toBeGreaterThanOrEqual(4);
 		expect(sent.filter(isRequestScoped)).toHaveLength(0);
-		expect(sent).toEqual(withoutCacheControl(withoutRequestScoped(ordinary.messages)).slice(0, sent.length));
+		expectWholeConversation(sent, ordinary);
 		// The tool call keeps the intent field the model produced.
 		const blocks = sent.flatMap(message => (Array.isArray(message.content) ? message.content : []));
 		expect(
@@ -358,11 +369,11 @@ describe("native compaction request equals the ordinary turn of the same session
 
 		expect(compaction.tools).toEqual(ordinary.tools);
 		expect(compaction.system).toEqual(ordinary.system);
-		// Nothing was left out, so the history is a prefix of what the turn sent, signatures included.
+		// Nothing was left out, so the history is what the turn sent plus its reply, signatures included.
 		const sent = withoutCacheControl(compaction.messages);
 		expect(sent.length).toBeGreaterThanOrEqual(4);
 		expect(sent.filter(isRequestScoped)).toHaveLength(0);
-		expect(sent).toEqual(withoutCacheControl(withoutRequestScoped(ordinary.messages)).slice(0, sent.length));
+		expectWholeConversation(sent, ordinary);
 		const blocks = sent.flatMap(message => (Array.isArray(message.content) ? message.content : []));
 		expect(blocks.some(block => block.type === "thinking" && block.signature === "sig-1")).toBe(true);
 		expect(
@@ -396,7 +407,7 @@ describe("native compaction request equals the ordinary turn of the same session
 			expect(JSON.stringify(compaction)).not.toContain(RECALL_MARKER);
 			expect(JSON.stringify(compaction)).not.toContain(ROSTER_MARKER);
 			const sent = withoutCacheControl(compaction.messages);
-			expect(sent).toEqual(withoutCacheControl(withoutRequestScoped(ordinary.messages)).slice(0, sent.length));
+			expectWholeConversation(sent, ordinary);
 			expect(result.summary).toContain("native summary");
 		});
 
@@ -602,9 +613,11 @@ describe("native compaction request equals the ordinary turn of the same session
 		const { ordinary, compaction } = await runTurnsThenCompaction(session, { signed: true, reopened: true });
 
 		const sent = withoutCacheControl(compaction.messages);
-		const expected = nativeThinkingBlocks(withoutCacheControl(ordinary.messages).slice(0, sent.length));
+		const expected = nativeThinkingBlocks(withoutCacheControl(ordinary.messages).slice(0, sent.length - 1));
 		expect(expected.length).toBeGreaterThanOrEqual(1);
-		expect(nativeThinkingBlocks(sent)).toEqual(expected);
+		// The reply the last turn got comes last, with its own signed thinking.
+		expect(nativeThinkingBlocks(sent)).toEqual([...expected, ...nativeThinkingBlocks(sent.slice(-1))]);
+		expect(nativeThinkingBlocks(sent.slice(-1)).map(block => block.signature)).toEqual(["sig-3"]);
 		expect(
 			nativeThinkingBlocks(sent).every(block => typeof block.signature === "string" && block.signature !== ""),
 		).toBe(true);
@@ -668,15 +681,19 @@ describe("native compaction request equals the ordinary turn of the same session
 		const turnCalls = calls.filter(call => call.kind === "turn");
 		const ordinary = turnCalls[turnCalls.length - 1].body;
 		const compaction = calls.filter(call => call.kind === "compaction")[0].body;
-		// The history ends with the first turn's answer, before the retained copy the second prompt follows;
-		// the copy that precedes the first prompt is not sent either.
+		// The whole conversation goes out: the first turn's answer, then the later prompts and answers, without
+		// the retained copies that precede the first and second prompts.
 		expect(requestShape(compaction).blocks).toEqual([
 			"user:string",
 			"assistant:tool_use",
 			"user:tool_result",
 			"assistant:text",
+			"user:string",
+			"assistant:text",
+			"user:string",
+			"assistant:text",
 		]);
-		expect(withoutCacheControl(compaction.messages)).toEqual(
+		expect(withoutCacheControl(compaction.messages).slice(0, 4)).toEqual(
 			withoutCacheControl(withoutRequestScoped(ordinary.messages)).slice(0, 4),
 		);
 	});
@@ -866,7 +883,7 @@ describe("native compaction request equals the ordinary turn of the same session
 			const { ordinary, compaction, result } = await runTurnsThenCompaction(session);
 
 			const sent = withoutCacheControl(compaction.messages);
-			expect(sent).toEqual(withoutCacheControl(withoutRequestScoped(ordinary.messages)).slice(0, sent.length));
+			expectWholeConversation(sent, ordinary);
 			expect(result.summary).toContain("native summary");
 		});
 	}
@@ -885,7 +902,7 @@ describe("native compaction request equals the ordinary turn of the same session
 		// The handler saw the native request's history too, and left it as it was.
 		expect(seen.length).toBeGreaterThan(calls.filter(call => call.kind === "turn").length);
 		const sent = withoutCacheControl(compaction.messages);
-		expect(sent).toEqual(withoutCacheControl(withoutRequestScoped(ordinary.messages)).slice(0, sent.length));
+		expectWholeConversation(sent, ordinary);
 		expect(result.summary).toContain("native summary");
 	});
 
@@ -898,7 +915,8 @@ describe("native compaction request equals the ordinary turn of the same session
 		expect(compactionShape.fields).toEqual([...turnShape.fields, "compaction"].sort());
 		expect(compactionShape.tools).toEqual(turnShape.tools);
 		// Block types of the compacted history match the leading messages of the turn (minus its request-scoped ones).
-		expect(compactionShape.blocks).toEqual(turnShape.blocks.slice(0, compactionShape.blocks.length));
+		expect(compactionShape.blocks.slice(0, -1)).toEqual(turnShape.blocks.slice(0, compactionShape.blocks.length - 1));
+		expect(compactionShape.blocks.at(-1)).toBe("assistant:text");
 	});
 
 	// Anthropic puts the effort level into the cached prefix: a request at another effort than the

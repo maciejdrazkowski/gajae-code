@@ -3,7 +3,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@gajae-code/agent-core";
-import type { AssistantMessage, TextContent, ToolCall, UserMessage } from "@gajae-code/ai";
+import type {
+	AssistantMessage,
+	OpenAIResponsesHistoryPayload,
+	TextContent,
+	ToolCall,
+	UserMessage,
+} from "@gajae-code/ai";
 import { getBundledModel } from "@gajae-code/ai";
 import { createAppendOnlyContextManager } from "@gajae-code/coding-agent/append-only-mode";
 import { ModelRegistry } from "@gajae-code/coding-agent/config/model-registry";
@@ -580,7 +586,7 @@ describe("SessionManager compacted cold-spill eviction", () => {
 		expect(compactionMessage.summary).toBe(summary);
 		expect(JSON.stringify(compactionMessage.providerPayload)).not.toContain("__gjcResidentBlob");
 		expect(compactionMessage.providerPayload?.type).toBe("openaiResponsesHistory");
-		const items = compactionMessage.providerPayload?.items;
+		const items = (compactionMessage.providerPayload as OpenAIResponsesHistoryPayload | undefined)?.items;
 		expect(items).toBeArray();
 		expect(items?.[0]?.encrypted_content).toBe(encryptedContent);
 		const messageItem = items?.[1] as { content?: Array<{ text?: unknown }> } | undefined;

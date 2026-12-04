@@ -41,12 +41,14 @@ import {
 	mapEffortToAnthropicAdaptiveEffort,
 	requiresAnthropicThinkingDisableWhenOff,
 	supportsAnthropicAdaptiveThinkingDisplay as supportsAdaptiveThinkingDisplay,
+	supportsAnthropicOnDemandCompaction,
 } from "../model-thinking";
 import { calculateCost } from "../models";
 import { readProviderDiagnostic } from "../provider-diagnostic";
 import { isUsageLimitError } from "../rate-limit-utils";
 import { getEnvApiKey, OUTPUT_FALLBACK_BUFFER } from "../stream";
 import type {
+	AnthropicCompactionBlockPayload,
 	Api,
 	AssistantMessage,
 	CacheRetention,
@@ -212,8 +214,29 @@ const claudeCodeBetaDefaults = ["claude-code-20250219", "oauth-2025-04-20", ...f
 const fineGrainedToolStreamingBeta = "fine-grained-tool-streaming-2025-05-14";
 const interleavedThinkingBeta = "interleaved-thinking-2025-05-14";
 const fastModeBeta = "fast-mode-2026-02-01";
-/** Beta header for on-demand compaction; sent only on the request that asks for a summary. */
+/** Beta header for on-demand compaction: on the request that asks for a summary and on every request that replays a signed block. */
 export const ANTHROPIC_COMPACTION_BETA = "compact-2026-09-04";
+
+/**
+ * The signed compaction block a request replays as its first message, or undefined. The summary
+ * message is the first message of a compacted conversation; the block replaces its text only for
+ * the provider that signed it, on a first-party model that supports on-demand compaction, and
+ * only when the block is complete. Anything else sends the summary text.
+ */
+export function findReplayableCompactionBlock(
+	messages: Message[],
+	model: Model,
+): AnthropicCompactionBlockPayload | undefined {
+	if (model.api !== "anthropic-messages" || model.provider !== "anthropic") return undefined;
+	if (!supportsAnthropicOnDemandCompaction(model.id)) return undefined;
+	const first = messages[0];
+	if (first?.role !== "user" || first.providerPayload?.type !== "anthropicCompactionBlock") return undefined;
+	const payload = first.providerPayload;
+	if (payload.provider !== model.provider) return undefined;
+	if (typeof payload.content !== "string" || payload.content.length === 0) return undefined;
+	if (typeof payload.signature !== "string" || payload.signature.length === 0) return undefined;
+	return payload;
+}
 
 function getHeaderCaseInsensitive(headers: Record<string, string> | undefined, headerName: string): string | undefined {
 	if (!headers) return undefined;
@@ -2466,7 +2489,10 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 				if (wantsAnthropicPriority && !extraBetas.includes(fastModeBeta)) {
 					extraBetas.push(fastModeBeta);
 				}
-				if (options?.compaction && !extraBetas.includes(ANTHROPIC_COMPACTION_BETA)) {
+				if (
+					(options?.compaction || findReplayableCompactionBlock(context.messages, model)) &&
+					!extraBetas.includes(ANTHROPIC_COMPACTION_BETA)
+				) {
 					extraBetas.push(ANTHROPIC_COMPACTION_BETA);
 				}
 
@@ -2761,7 +2787,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 						// the injected defaults. The built-client path already carries the
 						// beta in the client defaults and must not have a request-level
 						// header.
-						...(options?.client && options?.compaction
+						...(options?.client && (options?.compaction || findReplayableCompactionBlock(context.messages, model))
 							? { headers: { "anthropic-beta": injectedClientCompactionBetaHeader(options.client) } }
 							: {}),
 					},
@@ -2935,14 +2961,24 @@ export const streamAnthropic: StreamFunction<"anthropic-messages"> = (
 								});
 							} else if (options?.compaction && isRecord(event.content_block)) {
 								// On-demand compaction streams its summary as one whole `compaction`
-								// block (no deltas). The signed block is not replayed; its readable
-								// summary becomes the response text.
+								// block (no deltas). Its readable summary becomes the response text;
+								// the signed block itself rides along as the provider payload, so
+								// the caller can store it and replay it unchanged.
 								const compactionBlock: Record<string, unknown> = event.content_block;
 								if (compactionBlock.type === "compaction" && typeof compactionBlock.content === "string") {
 									streamedReplayUnsafeContent = true;
 									// Proof for the caller: this response really compacted, even
 									// if a proxy echoes a plain end_turn stop reason.
 									output.compaction = true;
+									if (typeof compactionBlock.signature === "string" && compactionBlock.signature.length > 0) {
+										output.providerPayload = {
+											type: "anthropicCompactionBlock",
+											provider: model.provider,
+											model: model.id,
+											content: compactionBlock.content,
+											signature: compactionBlock.signature,
+										};
+									}
 									const block: Block = { type: "text", text: compactionBlock.content, index: event.index };
 									output.content.push(block);
 									trackBlockByAnthropicIndex(event.index, block);
@@ -4603,9 +4639,21 @@ export function convertAnthropicMessages(
 	const params: MessageParam[] = [];
 
 	const transformedMessages = transformMessages(messages, model, normalizeToolCallId, options);
+	const compactionBlock = findReplayableCompactionBlock(transformedMessages, model);
 
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const msg = transformedMessages[i];
+
+		if (i === 0 && compactionBlock) {
+			// The summary message becomes the signed block, first and exactly as the API returned it.
+			params.push({
+				role: "assistant",
+				content: [
+					{ type: "compaction", content: compactionBlock.content, signature: compactionBlock.signature },
+				] as unknown as ContentBlockParam[],
+			});
+			continue;
+		}
 
 		if (msg.role === "user" || msg.role === "developer") {
 			if (!msg.content) continue;

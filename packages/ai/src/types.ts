@@ -895,7 +895,21 @@ export interface OpenAIResponsesHistoryPayload {
 	items: Array<Record<string, unknown>>;
 }
 
-export type ProviderPayload = OpenAIResponsesHistoryPayload;
+/**
+ * The signed `compaction` block an Anthropic on-demand compaction request returned, exactly as the
+ * API sent it. A later request to the same provider replays it as the first message instead of the
+ * summary text; a changed `content` or `signature` is rejected by the API.
+ */
+export interface AnthropicCompactionBlockPayload {
+	type: "anthropicCompactionBlock";
+	provider: string;
+	/** Model that wrote the summary. */
+	model: string;
+	content: string;
+	signature: string;
+}
+
+export type ProviderPayload = OpenAIResponsesHistoryPayload | AnthropicCompactionBlockPayload;
 
 export interface UserMessage {
 	role: "user";

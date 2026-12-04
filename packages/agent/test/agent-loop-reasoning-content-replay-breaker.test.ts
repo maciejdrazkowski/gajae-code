@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { agentLoop } from "@gajae-code/agent-core/agent-loop";
 import type { AgentContext, AgentLoopConfig, AgentMessage } from "@gajae-code/agent-core/types";
-import type { AssistantMessage } from "@gajae-code/ai";
+import type { AssistantMessage, OpenAIResponsesHistoryPayload } from "@gajae-code/ai";
 import { createMockModel } from "@gajae-code/ai/providers/mock";
 import { createUserMessage, identityConverter } from "./helpers";
 
@@ -80,7 +80,7 @@ describe("agentLoop reasoning-content replay circuit breaker", () => {
 
 		// The seeded reasoning item with empty encrypted_content must be stripped
 		// in place so a durable resume no longer carries the poison.
-		const payload = seeded.providerPayload;
+		const payload = seeded.providerPayload as OpenAIResponsesHistoryPayload | undefined;
 		expect(payload?.type).toBe("openaiResponsesHistory");
 		const reasoningItems = payload?.items.filter(i => i.type === "reasoning") ?? [];
 		expect(reasoningItems).toEqual([]);
@@ -136,7 +136,9 @@ describe("agentLoop reasoning-content replay circuit breaker", () => {
 		expect(last.stopReason).toBe("error");
 		expect(last.errorMessage).toBe(REASONING_REPLAY_ERROR);
 		// Non-reasoning items are untouched.
-		expect(seededWithoutReasoning.providerPayload?.items.length).toBe(1);
+		expect((seededWithoutReasoning.providerPayload as OpenAIResponsesHistoryPayload | undefined)?.items.length).toBe(
+			1,
+		);
 	});
 
 	it("spends the repair budget only once even if the error recurs (budget=1)", async () => {
@@ -184,7 +186,10 @@ describe("agentLoop reasoning-content replay circuit breaker", () => {
 		if (last.role !== "assistant") throw new Error("expected assistant");
 		expect(last.stopReason).toBe("error");
 		// The reasoning item is untouched for non-reasoning-content faults.
-		const reasoningItems = seeded.providerPayload?.items.filter(i => i.type === "reasoning") ?? [];
+		const reasoningItems =
+			(seeded.providerPayload as OpenAIResponsesHistoryPayload | undefined)?.items.filter(
+				i => i.type === "reasoning",
+			) ?? [];
 		expect(reasoningItems.length).toBe(1);
 	});
 
@@ -221,7 +226,10 @@ describe("agentLoop reasoning-content replay circuit breaker", () => {
 
 		expect(mock.calls.length).toBe(1);
 		// The valid reasoning item is preserved.
-		const reasoningItems = seeded.providerPayload?.items.filter(i => i.type === "reasoning") ?? [];
+		const reasoningItems =
+			(seeded.providerPayload as OpenAIResponsesHistoryPayload | undefined)?.items.filter(
+				i => i.type === "reasoning",
+			) ?? [];
 		expect(reasoningItems.length).toBe(1);
 	});
 });

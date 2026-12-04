@@ -6,7 +6,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as util from "node:util";
 import { type AgentMessage, canContinuePersistedHistory } from "@gajae-code/agent-core";
-import type { ConfiguredModelChainEntry as SharedConfiguredModelChainEntry } from "@gajae-code/agent-core/compaction";
+import {
+	anthropicCompactionBlockCoversKeptMessages,
+	getPreservedAnthropicCompactionBlock,
+	type ConfiguredModelChainEntry as SharedConfiguredModelChainEntry,
+} from "@gajae-code/agent-core/compaction";
 import type {
 	ImageContent,
 	Message,
@@ -3550,6 +3554,10 @@ export function buildSessionContext(
 
 	if (compaction) {
 		const providerPayload: ProviderPayload | undefined = (() => {
+			// The signed Anthropic block replaces the summary text on requests to the same provider; it
+			// is replayed only while the entry still carries the summary text the block was stored with.
+			const anthropicBlock = getPreservedAnthropicCompactionBlock(compaction.preserveData, compaction.summary);
+			if (anthropicBlock) return anthropicBlock;
 			const candidate = compaction.preserveData?.openaiRemoteCompaction;
 			if (!candidate || typeof candidate !== "object") return undefined;
 			const remote = candidate as { provider?: unknown; replacementHistory?: unknown };
@@ -3561,7 +3569,8 @@ export function buildSessionContext(
 				items: remote.replacementHistory as Array<Record<string, unknown>>,
 			};
 		})();
-		const remoteReplacementHistory = providerPayload?.items;
+		const remoteReplacementHistory =
+			providerPayload?.type === "openaiResponsesHistory" ? providerPayload.items : undefined;
 
 		// Emit summary first
 		messages.push(
@@ -3577,7 +3586,9 @@ export function buildSessionContext(
 		// Find compaction index in path
 		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
 
-		if (!remoteReplacementHistory) {
+		// A block compaction summarized the whole conversation, so the messages before it that
+		// the cut point would have kept are already inside the summary.
+		if (!remoteReplacementHistory && !anthropicCompactionBlockCoversKeptMessages(compaction.preserveData)) {
 			// Emit kept messages (before compaction, starting from firstKeptEntryId)
 			let foundFirstKept = false;
 			for (let i = 0; i < compactionIdx; i++) {
@@ -22041,7 +22052,9 @@ export class SessionManager {
 		const compactionIndex = pathEntries.findIndex(entry => entry.id === compaction.id);
 		const firstKeptIndex = pathEntries.findIndex(entry => entry.id === compaction.firstKeptEntryId);
 		const remote = compaction.preserveData?.openaiRemoteCompaction;
-		const hasRemoteReplacement = isRecord(remote) && Array.isArray(remote.replacementHistory);
+		const hasRemoteReplacement =
+			(isRecord(remote) && Array.isArray(remote.replacementHistory)) ||
+			anthropicCompactionBlockCoversKeptMessages(compaction.preserveData);
 		return pathEntries.map((entry, index) => {
 			const covered =
 				index < compactionIndex && (hasRemoteReplacement || (firstKeptIndex >= 0 && index < firstKeptIndex));

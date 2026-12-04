@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { Anthropic } from "@anthropic-ai/sdk";
 import { Effort, supportsAnthropicOnDemandCompaction } from "../src/model-thinking";
-import { ANTHROPIC_COMPACTION_BETA, streamAnthropic } from "../src/providers/anthropic";
+import { ANTHROPIC_COMPACTION_BETA, convertAnthropicMessages, streamAnthropic } from "../src/providers/anthropic";
 import { completeSimple } from "../src/stream";
 import type {
 	AssistantMessage,
@@ -617,6 +617,139 @@ describe("Anthropic compaction request failure isolation", () => {
 
 		expect(second.stopReason).toBe("stop");
 		expect(replayedThinkingTypes(ordinary.calls[0].body)).toHaveLength(1);
+	});
+});
+
+describe("Anthropic compaction block replay", () => {
+	const payload = {
+		type: "anthropicCompactionBlock" as const,
+		provider: "anthropic",
+		model: "claude-opus-5-5",
+		content: "Block summary text.",
+		signature: "sig-block",
+	};
+	const summaryMessage = {
+		role: "user" as const,
+		content: [{ type: "text" as const, text: "<summary>Block summary text.</summary>" }],
+		attribution: "agent" as const,
+		providerPayload: payload,
+		timestamp: 0,
+	};
+	const afterCompaction: Context = {
+		...context,
+		messages: [summaryMessage, { role: "user", content: "Next question.", timestamp: 3 }],
+	};
+
+	it("sends the stored block first, unchanged, instead of the summary text", () => {
+		const wire = convertAnthropicMessages(afterCompaction.messages, model, false);
+		expect(wire as unknown).toEqual([
+			{
+				role: "assistant",
+				content: [{ type: "compaction", content: payload.content, signature: payload.signature }],
+			},
+			{ role: "user", content: "Next question." },
+		]);
+	});
+
+	it("sends the summary text to a model that does not support on-demand compaction or to another provider", () => {
+		for (const other of [
+			{ ...model, id: "claude-haiku-4-5" },
+			{ ...model, provider: "openrouter" },
+		] as Model<"anthropic-messages">[]) {
+			const wire = convertAnthropicMessages(afterCompaction.messages, other, false);
+			expect(JSON.stringify(wire)).not.toContain("compaction");
+			expect(wire[0].role).toBe("user");
+			expect(JSON.stringify(wire[0])).toContain("Block summary text.");
+		}
+	});
+
+	it("sends text for a block that is incomplete, signed by another provider, or not the first message", () => {
+		for (const broken of [
+			{ ...payload, signature: "" },
+			{ ...payload, content: "" },
+			{ ...payload, provider: "openai" },
+		]) {
+			const wire = convertAnthropicMessages(
+				[{ ...summaryMessage, providerPayload: broken }, ...afterCompaction.messages.slice(1)],
+				model,
+				false,
+			);
+			expect(JSON.stringify(wire)).not.toContain('"type":"compaction"');
+		}
+		const notFirst = convertAnthropicMessages(
+			[{ role: "user", content: "Earlier.", timestamp: -1 }, ...afterCompaction.messages],
+			model,
+			false,
+		);
+		expect(JSON.stringify(notFirst)).not.toContain('"type":"compaction"');
+	});
+
+	it("adds the compaction beta header to an ordinary request that replays a block, and not otherwise", async () => {
+		const replay = capturingFetch(() => textResponse("Answer."));
+		await streamAnthropic(model, afterCompaction, { apiKey: "test-key", fetch: replay.fetch }).result();
+		expect(replay.calls[0].beta.split(",").filter(value => value === ANTHROPIC_COMPACTION_BETA)).toHaveLength(1);
+		// The cache breakpoint may sit on the block (the API allows it); content and signature are untouched.
+		expect((replay.calls[0].body.messages as Array<{ content: unknown }>)[0].content).toEqual([
+			expect.objectContaining({ type: "compaction", content: payload.content, signature: payload.signature }),
+		]);
+
+		const plain = capturingFetch(() => textResponse("Answer."));
+		await streamAnthropic(model, context, { apiKey: "test-key", fetch: plain.fetch }).result();
+		expect(plain.calls[0].beta.split(",")).not.toContain(ANTHROPIC_COMPACTION_BETA);
+	});
+
+	it("adds the beta header to a replaying request on an injected client", async () => {
+		const calls: Captured[] = [];
+		const client = new Anthropic({
+			apiKey: "test-key",
+			baseURL: "https://gateway.example.test",
+			defaultHeaders: { "anthropic-beta": "custom-beta-1" },
+			fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+				calls.push({
+					body: JSON.parse(String(init?.body)) as Record<string, unknown>,
+					beta: new Headers(init?.headers).get("anthropic-beta") ?? "",
+				});
+				return textResponse("Answer.");
+			}) as never,
+		});
+		await streamAnthropic(model, afterCompaction, { client }).result();
+		expect(calls[0].beta.split(",")).toEqual(expect.arrayContaining(["custom-beta-1", ANTHROPIC_COMPACTION_BETA]));
+	});
+
+	it("returns the signed block of a compaction response as the provider payload", async () => {
+		const { fetch } = capturingFetch(() => compactionResponse("Summary text."));
+		const result = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch,
+			compaction: { type: "summarize" },
+		}).result();
+		expect(result.providerPayload).toEqual({
+			type: "anthropicCompactionBlock",
+			provider: "anthropic",
+			model: "claude-opus-5-5",
+			content: "Summary text.",
+			signature: "sig",
+		});
+		expect(result.content).toEqual([expect.objectContaining({ type: "text", text: "Summary text." })]);
+	});
+
+	it("returns no payload for a compaction block without a signature", async () => {
+		const { fetch } = capturingFetch(() =>
+			sse([
+				messageStart,
+				{ type: "content_block_start", index: 0, content_block: { type: "compaction", content: "Unsigned." } },
+				{ type: "content_block_stop", index: 0 },
+				{ type: "message_delta", delta: { stop_reason: "compaction" }, usage: { output_tokens: 0 } },
+				{ type: "message_stop" },
+			]),
+		);
+		const result = await streamAnthropic(model, context, {
+			apiKey: "test-key",
+			fetch,
+			compaction: { type: "summarize" },
+		}).result();
+		expect(result.compaction).toBe(true);
+		expect(result.providerPayload).toBeUndefined();
 	});
 });
 
